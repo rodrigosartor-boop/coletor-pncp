@@ -58,9 +58,17 @@ com backoff exponencial, até 5 tentativas.
 
 ### 1. Banco no Supabase
 
+> **Em produção hoje: Neon**, projeto `coletor-pncp` (`cold-dew-54147048`), em São Paulo.
+> O compute tem `cron.database_name = neondb` e `pg_cron` nas preload libraries, e desliga
+> após 5 minutos parado. Por isso o coletor também roda `partman.run_maintenance_proc()`
+> no fim de cada `incremental`. A string de conexão local fica em `.env`, que não vai
+> para o git.
+
+Para montar no Supabase:
+
 1. Crie um projeto em <https://supabase.com>.
 2. Em **Database → Extensions**, habilite `pg_partman` e `pg_cron`.
-3. Em **SQL Editor**, cole e rode o `schema.sql`.
+3. Em **SQL Editor**, rode o `schema.sql` e depois o `cron.sql`.
 4. Em **Connect → Connection string → URI**, copie a string do **Session pooler**
    (porta 5432; o GitHub Actions não tem IPv6, então a conexão direta não funciona) e
    coloque a senha do banco no lugar de `[YOUR-PASSWORD]`. Acrescente `?sslmode=require`.
@@ -71,15 +79,15 @@ com backoff exponencial, até 5 tentativas.
 
 ### 2. GitHub
 
-1. Crie um repositório **privado** e envie esta pasta:
-   ```bash
-   git remote add origin https://github.com/<usuario>/coletor-pncp.git
-   git push -u origin main
-   ```
+1. Repositório privado: <https://github.com/rodrigosartor-boop/coletor-pncp>.
 2. Em **Settings → Secrets and variables → Actions → New repository secret**, crie
    `DATABASE_URL` com a string do passo 1.4.
-3. Em **Actions → Coletor PNCP → Run workflow**, rode `historico 365` uma vez. Se passar
-   das 6 horas do GitHub Actions, rode em blocos menores (`historico 90` etc.) ou localmente.
+3. Em **Actions → Coletor PNCP → Run workflow**, rode `historico 365`. No teste, dois dias
+   levaram cerca de 28 minutos, então 12 meses levam dezenas de horas e não cabem nas 6 horas
+   de um job. O modo é retomável: grava o progresso a cada janela de 30 dias
+   (`coletor_estado.historico_concluido_ate`). Rode `historico 365` de novo até o log dizer
+   "historico ja concluido".
+   Medidas do teste: cerca de 3.300 compras e 17 MB por dia, ou seja, uns 6 GB em 12 meses.
 4. A partir daí o cron `0 */2 * * *` roda `incremental` sozinho.
 
 ### 3. Conferir

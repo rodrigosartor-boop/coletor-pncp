@@ -3,7 +3,7 @@
 
 CREATE SCHEMA IF NOT EXISTS partman;
 CREATE EXTENSION IF NOT EXISTS pg_partman SCHEMA partman;
-CREATE EXTENSION IF NOT EXISTS pg_cron;
+-- pg_cron fica em cron.sql (precisa rodar no banco "postgres").
 
 -- ------------------------------------------------------------ compra
 CREATE TABLE IF NOT EXISTS public.compra (
@@ -94,6 +94,4 @@ UPDATE partman.part_config
  WHERE parent_table IN ('public.compra', 'public.contrato');
 
 -- ------------------------------------------------------------ pg_cron
--- Manutencao diaria as 03:00 (horario do servidor; no Supabase e UTC = 00:00 de Brasilia).
-SELECT cron.unschedule(jobid) FROM cron.job WHERE jobname = 'partman-manutencao';
-SELECT cron.schedule('partman-manutencao', '0 3 * * *', $$CALL partman.run_maintenance_proc()$$);
+-- Ver cron.sql: agenda partman.run_maintenance_proc() as 03:00 diarias.

@@ -60,7 +60,7 @@ def http_get(url, params=None):
                                                "User-Agent": "coletor-pncp/1.0"})
     for tentativa in range(1, MAX_TENTATIVAS + 1):
         try:
-            with urllib.request.urlopen(req, timeout=120) as r:
+            with urllib.request.urlopen(req, timeout=60) as r:
                 corpo = r.read()
                 return json.loads(corpo) if corpo else None
         except urllib.error.HTTPError as e:
@@ -174,18 +174,69 @@ def compra_por_id(cnpj, ano, seq):
 
 
 # ---------------------------------------------------------------- banco
+class Banco:
+    """Conexao com reconexao automatica. Nenhuma transacao fica aberta durante chamadas
+    HTTP: cada operacao abre, executa e faz commit (o Neon derruba conexoes paradas)."""
+
+    def __init__(self, url):
+        self.url, self.conn = url, None
+
+    def _conn(self):
+        import psycopg2
+        if self.conn is None or self.conn.closed:
+            self.conn = psycopg2.connect(self.url, keepalives=1, keepalives_idle=30,
+                                         keepalives_interval=10, keepalives_count=5)
+        return self.conn
+
+    def executar(self, fn, autocommit=False):
+        import psycopg2
+        for tentativa in range(1, 4):
+            try:
+                conn = self._conn()
+                conn.autocommit = autocommit
+                with conn.cursor() as cur:
+                    r = fn(cur)
+                if not autocommit:
+                    conn.commit()
+                return r
+            except (psycopg2.OperationalError, psycopg2.InterfaceError) as e:
+                log.warning("conexao com o banco caiu (%s), reconectando (tentativa %d/3)",
+                            str(e).strip(), tentativa)
+                self.close()
+                time.sleep(2 * tentativa)
+        raise RuntimeError("banco indisponivel apos 3 tentativas")
+
+    def consultar(self, sql, params=None):
+        return self.executar(lambda cur: (cur.execute(sql, params), cur.fetchall())[1])
+
+    def gravar(self, comandos):
+        """comandos: lista de (sql, params), gravados numa unica transacao."""
+        def fn(cur):
+            for sql, p in comandos:
+                cur.execute(sql, p)
+        self.executar(fn)
+
+    def close(self):
+        try:
+            if self.conn is not None:
+                self.conn.close()
+        except Exception:
+            pass
+        self.conn = None
+
+
 def conectar():
-    import psycopg2  # import tardio: o modo dry roda sem psycopg2
     url = os.environ.get("DATABASE_URL")
+    if not url and os.path.exists(".env"):  # uso local; no GitHub vem do secret
+        for linha in open(".env", encoding="utf-8"):
+            if linha.startswith("DATABASE_URL="):
+                url = linha.split("=", 1)[1].strip()
     if not url:
         sys.exit("DATABASE_URL nao definida")
-    conn = psycopg2.connect(url)  # sslmode=require na propria URL e aceito
-    conn.autocommit = False
-    with conn.cursor() as cur:
-        cur.execute("""CREATE TABLE IF NOT EXISTS coletor_estado (
-                         chave text PRIMARY KEY, valor text, atualizado_em timestamptz DEFAULT now())""")
-    conn.commit()
-    return conn
+    db = Banco(url)  # sslmode=require na propria URL e aceito
+    db.gravar([("""CREATE TABLE IF NOT EXISTS coletor_estado (
+                     chave text PRIMARY KEY, valor text, atualizado_em timestamptz DEFAULT now())""", None)])
+    return db
 
 
 def ts(v):
@@ -277,18 +328,26 @@ def linha_contrato(c):
     }
 
 
-def precisa_detalhar(cur, compras):
+def precisa_detalhar(db, compras):
     """Detalha so compras novas ou com dataAtualizacaoGlobal diferente da gravada."""
     ids = [c["numeroControlePNCP"] for c in compras]
-    cur.execute("""SELECT numero_controle_pncp, data_atualizacao_global FROM compra
-                   WHERE numero_controle_pncp = ANY(%s) AND detalhado_em IS NOT NULL""", (ids,))
-    salvo = dict(cur.fetchall())
+    salvo = dict(db.consultar("""SELECT numero_controle_pncp, data_atualizacao_global FROM compra
+                                 WHERE numero_controle_pncp = ANY(%s) AND detalhado_em IS NOT NULL""", (ids,)))
     return [c for c in compras
             if c["numeroControlePNCP"] not in salvo
             or salvo[c["numeroControlePNCP"]] != ts(c.get("dataAtualizacaoGlobal"))]
 
 
-def gravar_compras(conn, origem):
+def _det(c):
+    try:
+        return c["numeroControlePNCP"], detalhar(
+            c["orgaoEntidade"]["cnpj"], c["anoCompra"], c["sequencialCompra"])
+    except Exception as e:  # um detalhe com erro nao derruba o lote; volta na proxima execucao
+        log.error("detalhe %s: %s", c["numeroControlePNCP"], e)
+        return c["numeroControlePNCP"], None
+
+
+def gravar_compras(db, origem):
     total = detalhadas = 0
     lote = []
 
@@ -296,27 +355,14 @@ def gravar_compras(conn, origem):
         nonlocal total, detalhadas
         if not lote:
             return
-        unicos = {c["numeroControlePNCP"]: c for c in lote}.values()
-        with conn.cursor() as cur:
-            alvo = precisa_detalhar(cur, list(unicos)) if DETALHAR else []
-            alvo_ids = {c["numeroControlePNCP"] for c in alvo}
-
-            def det(c):
-                try:
-                    return c["numeroControlePNCP"], detalhar(
-                        c["orgaoEntidade"]["cnpj"], c["anoCompra"], c["sequencialCompra"])
-                except Exception as e:  # um detalhe com erro nao derruba o lote
-                    log.error("detalhe %s: %s", c["numeroControlePNCP"], e)
-                    return c["numeroControlePNCP"], None
-
-            with ThreadPoolExecutor(WORKERS) as ex:
-                detalhes = dict(ex.map(det, alvo))
-            for c in unicos:
-                d = detalhes.get(c["numeroControlePNCP"]) if c["numeroControlePNCP"] in alvo_ids else None
-                cur.execute(SQL_COMPRA, linha_compra(c, d))
-                detalhadas += 1 if d else 0
-        conn.commit()
+        unicos = list({c["numeroControlePNCP"]: c for c in lote}.values())
+        alvo = precisa_detalhar(db, unicos) if DETALHAR else []
+        with ThreadPoolExecutor(WORKERS) as ex:   # HTTP fora de qualquer transacao
+            detalhes = dict(ex.map(_det, alvo))
+        db.gravar([(SQL_COMPRA, linha_compra(c, detalhes.get(c["numeroControlePNCP"])))
+                   for c in unicos])
         total += len(unicos)
+        detalhadas += sum(1 for d in detalhes.values() if d)
         log.info("compras gravadas: %d (detalhadas: %d)", total, detalhadas)
         lote.clear()
 
@@ -329,7 +375,7 @@ def gravar_compras(conn, origem):
     return total
 
 
-def gravar_contratos(conn, origem):
+def gravar_contratos(db, origem):
     """Grava so contratos cuja compra e de modalidade aceita (consulta o banco e, se
     a compra nao estiver la, o detalhe da compra na API, com cache)."""
     cache = {}
@@ -337,37 +383,31 @@ def gravar_contratos(conn, origem):
     lote = []
 
     def compra_ok(ncp):
-        if ncp in cache:
-            return cache[ncp]
         try:
             cnpj, ano, seq = partes_id(ncp)
-            c = http_get(f"{PNCP}/orgaos/{cnpj}/compras/{ano}/{seq}")
-            ok = bool(c) and aceita(c)
+            c = compra_por_id(cnpj, ano, seq)  # na base /api/pncp este caminho da 301
+            return ncp, bool(c) and aceita(c)
         except Exception as e:
             log.error("compra do contrato %s: %s", ncp, e)
-            ok = False
-        cache[ncp] = ok
-        return ok
+            return ncp, None  # erro: nao cacheia, tenta de novo se aparecer outra vez
 
     def descarregar():
         nonlocal total
         if not lote:
             return
-        with conn.cursor() as cur:
-            ncps = list({c.get("numeroControlePncpCompra") for c in lote} - {None} - set(cache))
-            if ncps:
-                cur.execute("SELECT DISTINCT numero_controle_pncp FROM compra WHERE numero_controle_pncp = ANY(%s)", (ncps,))
-                for (n,) in cur.fetchall():
-                    cache[n] = True
-                faltam = [n for n in ncps if n not in cache]
-                with ThreadPoolExecutor(WORKERS) as ex:
-                    list(ex.map(compra_ok, faltam))
-            for c in lote:
-                ncp = c.get("numeroControlePncpCompra")
-                if ncp and cache.get(ncp):
-                    cur.execute(SQL_CONTRATO, linha_contrato(c))
-                    total += 1
-        conn.commit()
+        ncps = list({c.get("numeroControlePncpCompra") for c in lote} - {None} - set(cache))
+        if ncps:
+            for (n,) in db.consultar("SELECT DISTINCT numero_controle_pncp FROM compra "
+                                     "WHERE numero_controle_pncp = ANY(%s)", (ncps,)):
+                cache[n] = True
+            faltam = [n for n in ncps if n not in cache]
+            with ThreadPoolExecutor(WORKERS) as ex:
+                for n, ok in ex.map(compra_ok, faltam):
+                    if ok is not None:
+                        cache[n] = ok
+        aceitos = [c for c in lote if cache.get(c.get("numeroControlePncpCompra"))]
+        db.gravar([(SQL_CONTRATO, linha_contrato(c)) for c in aceitos])
+        total += len(aceitos)
         log.info("contratos gravados: %d", total)
         lote.clear()
 
@@ -380,16 +420,13 @@ def gravar_contratos(conn, origem):
     return total
 
 
-def estado(conn, chave, valor=None):
-    with conn.cursor() as cur:
-        if valor is None:
-            cur.execute("SELECT valor FROM coletor_estado WHERE chave = %s", (chave,))
-            r = cur.fetchone()
-            return r[0] if r else None
-        cur.execute("""INSERT INTO coletor_estado (chave, valor) VALUES (%s, %s)
-                       ON CONFLICT (chave) DO UPDATE SET valor = EXCLUDED.valor, atualizado_em = now()""",
-                    (chave, valor))
-    conn.commit()
+def estado(db, chave, valor=None):
+    if valor is None:
+        r = db.consultar("SELECT valor FROM coletor_estado WHERE chave = %s", (chave,))
+        return r[0][0] if r else None
+    db.gravar([("""INSERT INTO coletor_estado (chave, valor) VALUES (%s, %s)
+                   ON CONFLICT (chave) DO UPDATE SET valor = EXCLUDED.valor, atualizado_em = now()""",
+                (chave, valor))])
 
 
 # ---------------------------------------------------------------- modos
@@ -404,18 +441,41 @@ def modo_incremental():
     gravar_compras(conn, contratacoes("atualizacao", inicio, hoje))
     gravar_contratos(conn, contratos(inicio, hoje))
     estado(conn, "ultima_data_incremental", hoje.isoformat())
+    manutencao(conn)
     conn.close()
 
 
+def manutencao(conn):
+    """Rede de seguranca do pg_cron: em bancos que desligam ociosos (Neon), o job das 03:00
+    pode nao disparar. Rodar aqui garante particoes futuras e a retencao de 12 meses."""
+    try:
+        conn.executar(lambda cur: cur.execute("CALL partman.run_maintenance_proc()"), autocommit=True)
+        log.info("manutencao pg_partman OK")
+    except Exception as e:
+        log.warning("manutencao pg_partman falhou: %s", e)
+
+
 def modo_historico(dias):
+    """Retomavel: grava o progresso a cada janela de 30 dias. Se o job cair (limite de
+    6h do GitHub Actions), rodar de novo continua da janela seguinte."""
     conn = conectar()
     fim = date.today()
     inicio = fim - timedelta(days=dias)
+    feito = estado(conn, "historico_concluido_ate")
+    if feito and date.fromisoformat(feito) >= inicio:
+        inicio = date.fromisoformat(feito) + timedelta(days=1)
+        log.info("retomando historico depois de %s", feito)
+    if inicio > fim:
+        log.info("historico ja concluido ate %s", feito)
     log.info("historico de %s ate %s", inicio, fim)
-    gravar_compras(conn, contratacoes("publicacao", inicio, fim))
-    gravar_contratos(conn, contratos(inicio, fim))
     if not estado(conn, "ultima_data_incremental"):
         estado(conn, "ultima_data_incremental", fim.isoformat())
+    for a, b in janelas(inicio, fim):
+        gravar_compras(conn, contratacoes("publicacao", a, b))
+        gravar_contratos(conn, contratos(a, b))
+        estado(conn, "historico_concluido_ate", b.isoformat())
+        log.info("janela %s..%s concluida", a, b)
+    manutencao(conn)
     conn.close()
 
 
@@ -427,10 +487,9 @@ def modo_manual(numero_controle):
     if not aceita(c):
         log.warning("Modalidade %s / modo de disputa %s fora do filtro; gravando mesmo assim (modo manual)",
                     c.get("modalidadeNome"), c.get("modoDisputaNome"))
+    det = detalhar(cnpj, ano, seq)
     conn = conectar()
-    with conn.cursor() as cur:
-        cur.execute(SQL_COMPRA, linha_compra(c, detalhar(cnpj, ano, seq)))
-    conn.commit()
+    conn.gravar([(SQL_COMPRA, linha_compra(c, det))])
     conn.close()
     log.info("compra %s gravada com detalhes", numero_controle)
 
