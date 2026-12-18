@@ -82,16 +82,19 @@ Para montar no Supabase:
 1. Repositório privado: <https://github.com/rodrigosartor-boop/coletor-pncp>.
 2. Em **Settings → Secrets and variables → Actions → New repository secret**, crie
    `DATABASE_URL` com a string do passo 1.4.
-3. Em **Actions → Coletor PNCP → Run workflow**, rode `historico 365` uma vez. Cada dia de
-   dados leva cerca de 14 minutos, então 12 meses levam umas 85 horas e não cabem nas 6 horas
-   de um job. A carga é retomável:
-   - O comando registra o alvo no banco (`coletor_estado.historico_inicio` e `historico_fim`)
-     e coleta por até 320 minutos (`HISTORICO_MINUTOS`).
-   - O progresso é salvo dia a dia em `historico_concluido_ate`.
-   - Cada execução do `incremental`, de 2 em 2 horas, avança mais 90 minutos
-     (`HISTORICO_MINUTOS_INCREMENTAL`) até chegar em `historico_fim`. Não precisa disparar nada de novo.
-
-   Medidas do teste: cerca de 3.300 compras e 17 MB por dia, ou seja, uns 6 GB em 12 meses.
+3. Em **Actions → Coletor PNCP → Run workflow**, rode `historico 365` uma vez.
+   - A carga antiga grava **só a lista** de compras e contratos, sem itens, arquivos nem
+     histórico (`HISTORICO_DETALHAR=0`). Compras antigas atualizadas depois são detalhadas
+     pelo incremental.
+   - Cada dia leva cerca de 7 minutos, porque a API demora vários segundos por página e o
+     coletor busca 4 páginas em paralelo (`PAGINAS_PARALELAS`).
+   - O progresso é salvo dia a dia em `coletor_estado.historico_concluido_ate`.
+   - O primeiro disparo coleta por até 320 minutos (`HISTORICO_MINUTOS`). Depois, cada
+     incremental avança mais 90 minutos (`HISTORICO_MINUTOS_INCREMENTAL`) até `historico_fim`.
+   - Se a API falhar, o dia fica para a execução seguinte, sem derrubar o resto.
+   - Medidas: cerca de 3.300 compras por dia. Com detalhe são cerca de 17 MB por dia; só a lista ocupa bem menos.
+   - O repositório é **público** porque Actions em repositório privado gratuito tem só
+     2.000 minutos por mês, e este coletor precisa de mais. A senha do banco fica só no secret.
 4. A partir daí o cron `0 */2 * * *` roda `incremental` sozinho.
 
 ### 3. Conferir

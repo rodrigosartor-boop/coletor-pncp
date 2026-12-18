@@ -44,10 +44,14 @@ JANELA_DIAS = 30
 RETENCAO_DIAS = 366
 MAX_TENTATIVAS = 5
 WORKERS = int(os.getenv("WORKERS", "6"))
+PAGINAS_PARALELAS = int(os.getenv("PAGINAS_PARALELAS", "4"))
 DETALHAR = os.getenv("DETALHAR", "1") == "1"
 # Tempo de carga historica por execucao (GitHub Actions corta o job em 6h; cron a cada 2h)
 HISTORICO_MINUTOS = int(os.getenv("HISTORICO_MINUTOS", "320"))
 HISTORICO_MINUTOS_INCREMENTAL = int(os.getenv("HISTORICO_MINUTOS_INCREMENTAL", "90"))
+# Carga antiga so com a lista (sem itens/arquivos/historico): ~1 requisicao por 50 compras.
+# Compras antigas que forem atualizadas depois sao detalhadas pelo incremental.
+HISTORICO_DETALHAR = os.getenv("HISTORICO_DETALHAR", "0") == "1"
 
 logging.basicConfig(stream=sys.stdout, level=logging.INFO,
                     format="%(asctime)s %(levelname)s %(message)s")
@@ -70,7 +74,7 @@ def http_get(url, params=None):
             if e.code in (204, 404):
                 return None
             if e.code == 429 or e.code >= 500:
-                espera = int(e.headers.get("Retry-After") or 0) or 2 ** tentativa
+                espera = int(e.headers.get("Retry-After") or 0) or 5 * 2 ** (tentativa - 1)
                 log.warning("HTTP %s em %s (tentativa %d/%d), aguardando %ss",
                             e.code, url, tentativa, MAX_TENTATIVAS, espera)
                 time.sleep(espera)
@@ -97,15 +101,19 @@ def janelas(inicio, fim, dias=JANELA_DIAS):
 
 
 def paginar(path, params, tamanho):
-    pagina = 1
-    while True:
-        d = http_get(CONSULTA + path, {**params, "pagina": pagina, "tamanhoPagina": tamanho})
-        if not d or d.get("empty") or not d.get("data"):
-            return
-        yield from d["data"]
-        if not d.get("paginasRestantes"):
-            return
-        pagina += 1
+    """Le a pagina 1 e busca as demais em paralelo (a API leva varios segundos por pagina)."""
+    d = http_get(CONSULTA + path, {**params, "pagina": 1, "tamanhoPagina": tamanho})
+    if not d or d.get("empty") or not d.get("data"):
+        return
+    yield from d["data"]
+    total = d.get("totalPaginas") or 1
+    if total < 2:
+        return
+    with ThreadPoolExecutor(PAGINAS_PARALELAS) as ex:
+        for pg in ex.map(lambda p: http_get(CONSULTA + path, {**params, "pagina": p, "tamanhoPagina": tamanho}),
+                         range(2, total + 1)):
+            if pg and pg.get("data"):
+                yield from pg["data"]
 
 
 def aceita(compra):
@@ -350,7 +358,8 @@ def _det(c):
         return c["numeroControlePNCP"], None
 
 
-def gravar_compras(db, origem):
+def gravar_compras(db, origem, detalhar=None):
+    detalhar = DETALHAR if detalhar is None else detalhar
     total = detalhadas = 0
     lote = []
 
@@ -359,7 +368,7 @@ def gravar_compras(db, origem):
         if not lote:
             return
         unicos = list({c["numeroControlePNCP"]: c for c in lote}.values())
-        alvo = precisa_detalhar(db, unicos) if DETALHAR else []
+        alvo = precisa_detalhar(db, unicos) if detalhar else []
         with ThreadPoolExecutor(WORKERS) as ex:   # HTTP fora de qualquer transacao
             detalhes = dict(ex.map(_det, alvo))
         db.gravar([(SQL_COMPRA, linha_compra(c, detalhes.get(c["numeroControlePNCP"])))
@@ -378,7 +387,7 @@ def gravar_compras(db, origem):
     return total
 
 
-def gravar_contratos(db, origem):
+def gravar_contratos(db, origem, checar_api=True):
     """Grava so contratos cuja compra e de modalidade aceita (consulta o banco e, se
     a compra nao estiver la, o detalhe da compra na API, com cache)."""
     cache = {}
@@ -403,7 +412,7 @@ def gravar_contratos(db, origem):
             for (n,) in db.consultar("SELECT DISTINCT numero_controle_pncp FROM compra "
                                      "WHERE numero_controle_pncp = ANY(%s)", (ncps,)):
                 cache[n] = True
-            faltam = [n for n in ncps if n not in cache]
+            faltam = [n for n in ncps if n not in cache] if checar_api else []
             with ThreadPoolExecutor(WORKERS) as ex:
                 for n, ok in ex.map(compra_ok, faltam):
                     if ok is not None:
@@ -440,13 +449,23 @@ def modo_incremental():
     # API trabalha por dia: reprocessa desde o dia da ultima execucao (upsert e idempotente)
     inicio = date.fromisoformat(ultima) if ultima else hoje - timedelta(days=1)
     log.info("incremental de %s ate %s", inicio, hoje)
-    gravar_compras(conn, contratacoes("publicacao", inicio, hoje))
-    gravar_compras(conn, contratacoes("atualizacao", inicio, hoje))
-    gravar_contratos(conn, contratos(inicio, hoje))
-    estado(conn, "ultima_data_incremental", hoje.isoformat())
+    falhou = False
+    for nome, passo in (("publicacao", lambda: gravar_compras(conn, contratacoes("publicacao", inicio, hoje))),
+                        ("atualizacao", lambda: gravar_compras(conn, contratacoes("atualizacao", inicio, hoje))),
+                        ("contratos", lambda: gravar_contratos(conn, contratos(inicio, hoje)))):
+        try:
+            passo()
+        except RuntimeError as e:  # API indisponivel: a proxima execucao refaz desde o mesmo dia
+            falhou = True
+            log.error("incremental %s interrompido: %s", nome, e)
+    if not falhou:
+        estado(conn, "ultima_data_incremental", hoje.isoformat())
     manutencao(conn)
-    continuar_historico(conn, HISTORICO_MINUTOS_INCREMENTAL)
+    if not falhou:
+        continuar_historico(conn, HISTORICO_MINUTOS_INCREMENTAL)
     conn.close()
+    if falhou:
+        sys.exit(1)
 
 
 def manutencao(conn):
@@ -491,8 +510,13 @@ def continuar_historico(db, minutos):
     limite = time.monotonic() + minutos * 60
     log.info("historico: continuando em %s (alvo %s..%s, limite %d min)", dia, ini, fim, minutos)
     while dia <= fim and time.monotonic() < limite:
-        gravar_compras(db, contratacoes("publicacao", dia, dia))
-        gravar_contratos(db, contratos(dia, dia))
+        try:
+            gravar_compras(db, contratacoes("publicacao", dia, dia), detalhar=HISTORICO_DETALHAR)
+            # contratos da carga antiga: so os de compras ja gravadas (sem consulta extra a API)
+            gravar_contratos(db, contratos(dia, dia), checar_api=False)
+        except RuntimeError as e:
+            log.error("historico: dia %s interrompido (%s); fica para a proxima execucao", dia, e)
+            break
         estado(db, "historico_concluido_ate", dia.isoformat())
         log.info("historico: dia %s concluido", dia)
         dia += timedelta(days=1)
