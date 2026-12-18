@@ -88,7 +88,11 @@ Para montar no Supabase:
      pelo incremental.
    - Cada dia leva cerca de 7 minutos, porque a API demora vários segundos por página e o
      coletor busca 4 páginas em paralelo (`PAGINAS_PARALELAS`).
-   - O progresso é salvo dia a dia em `coletor_estado.historico_concluido_ate`.
+   - A carga vai **de hoje para trás**: os dados recentes chegam primeiro e não se gasta
+     tempo com dias perto de sair pela retenção. O progresso é salvo dia a dia em
+     `coletor_estado.historico_concluido_desde`, que guarda o dia mais antigo já carregado.
+   - A retenção do `pg_partman` apaga um mês inteiro de uma vez: a partição de um mês sai
+     quando o mês todo passa de 12 meses (dezembro de 2025 sai em 01/01/2027).
    - O primeiro disparo coleta por até 320 minutos (`HISTORICO_MINUTOS`). Depois, cada
      incremental avança mais 90 minutos (`HISTORICO_MINUTOS_INCREMENTAL`) até `historico_fim`.
    - Se a API falhar, o dia fica para a execução seguinte, sem derrubar o resto.

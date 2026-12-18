@@ -497,19 +497,26 @@ def modo_historico(dias):
 
 
 def continuar_historico(db, minutos):
-    """Avanca a carga historica pendente, um dia por vez, ate o limite de tempo."""
+    """Avanca a carga historica pendente de HOJE PARA TRAS, um dia por vez, ate o limite de
+    tempo: os dados mais recentes chegam primeiro e nao se gasta tempo com dias que estao
+    perto de sair pela retencao. O progresso fica em historico_concluido_desde (o dia mais
+    antigo ja carregado nessa direcao)."""
     ini, fim = estado(db, "historico_inicio"), estado(db, "historico_fim")
     if not ini or not fim:
         return
-    ini, fim = date.fromisoformat(ini), date.fromisoformat(fim)
-    feito = estado(db, "historico_concluido_ate")
-    dia = max(ini, date.fromisoformat(feito) + timedelta(days=1)) if feito else ini
-    if dia > fim:
-        log.info("historico concluido (%s ate %s)", ini, fim)
+    # piso: inicio pedido, mas nunca um dia que ja saiu da janela de retencao
+    piso = max(date.fromisoformat(ini), date.today() - timedelta(days=RETENCAO_DIAS - 1))
+    antigo = estado(db, "historico_concluido_ate")  # bloco antigo ja feito (carga anterior)
+    if antigo:
+        piso = max(piso, date.fromisoformat(antigo) + timedelta(days=1))
+    desde = estado(db, "historico_concluido_desde")
+    dia = date.fromisoformat(desde) - timedelta(days=1) if desde else date.fromisoformat(fim)
+    if dia < piso:
+        log.info("historico concluido (%s ate %s)", piso, fim)
         return
     limite = time.monotonic() + minutos * 60
-    log.info("historico: continuando em %s (alvo %s..%s, limite %d min)", dia, ini, fim, minutos)
-    while dia <= fim and time.monotonic() < limite:
+    log.info("historico: continuando em %s, de tras para frente ate %s (limite %d min)", dia, piso, minutos)
+    while dia >= piso and time.monotonic() < limite:
         try:
             gravar_compras(db, contratacoes("publicacao", dia, dia), detalhar=HISTORICO_DETALHAR)
             # contratos da carga antiga: so os de compras ja gravadas (sem consulta extra a API)
@@ -517,10 +524,10 @@ def continuar_historico(db, minutos):
         except RuntimeError as e:
             log.error("historico: dia %s interrompido (%s); fica para a proxima execucao", dia, e)
             break
-        estado(db, "historico_concluido_ate", dia.isoformat())
+        estado(db, "historico_concluido_desde", dia.isoformat())
         log.info("historico: dia %s concluido", dia)
-        dia += timedelta(days=1)
-    restante = (fim - dia).days + 1
+        dia -= timedelta(days=1)
+    restante = (dia - piso).days + 1
     log.info("historico: %s", "concluido" if restante <= 0 else f"faltam {restante} dias")
 
 
