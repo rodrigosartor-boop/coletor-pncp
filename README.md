@@ -94,7 +94,10 @@ Para montar no Supabase:
    - A retenção do `pg_partman` apaga um mês inteiro de uma vez: a partição de um mês sai
      quando o mês todo passa de 12 meses (dezembro de 2025 sai em 01/01/2027).
    - O primeiro disparo coleta por até 320 minutos (`HISTORICO_MINUTOS`). Depois, cada
-     incremental avança mais 90 minutos (`HISTORICO_MINUTOS_INCREMENTAL`) até `historico_fim`.
+     incremental avança mais 90 minutos (`HISTORICO_MINUTOS_INCREMENTAL`).
+   - Enquanto houver dias pendentes, cada execução dispara a próxima sozinha (passo
+     "Continuar carga historica" do workflow, com 280 minutos de histórico), porque o cron do
+     GitHub pode atrasar horas. A cadeia para quando a carga termina.
    - Se a API falhar, o dia fica para a execução seguinte, sem derrubar o resto.
    - Medidas: cerca de 3.300 compras por dia. Com detalhe são cerca de 17 MB por dia; só a lista ocupa bem menos.
    - O repositório é **público** porque Actions em repositório privado gratuito tem só

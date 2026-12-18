@@ -463,6 +463,7 @@ def modo_incremental():
     manutencao(conn)
     if not falhou:
         continuar_historico(conn, HISTORICO_MINUTOS_INCREMENTAL)
+    sinalizar_pendencia(conn)
     conn.close()
     if falhou:
         sys.exit(1)
@@ -493,17 +494,15 @@ def modo_historico(dias):
         estado(db, "ultima_data_incremental", hoje.isoformat())
     continuar_historico(db, HISTORICO_MINUTOS)
     manutencao(db)
+    sinalizar_pendencia(db)
     db.close()
 
 
-def continuar_historico(db, minutos):
-    """Avanca a carga historica pendente de HOJE PARA TRAS, um dia por vez, ate o limite de
-    tempo: os dados mais recentes chegam primeiro e nao se gasta tempo com dias que estao
-    perto de sair pela retencao. O progresso fica em historico_concluido_desde (o dia mais
-    antigo ja carregado nessa direcao)."""
+def limites_historico(db):
+    """(proximo dia a carregar, piso, fim) ou None se nao ha carga historica marcada."""
     ini, fim = estado(db, "historico_inicio"), estado(db, "historico_fim")
     if not ini or not fim:
-        return
+        return None
     # piso: inicio pedido, mas nunca um dia que ja saiu da janela de retencao
     piso = max(date.fromisoformat(ini), date.today() - timedelta(days=RETENCAO_DIAS - 1))
     antigo = estado(db, "historico_concluido_ate")  # bloco antigo ja feito (carga anterior)
@@ -511,6 +510,35 @@ def continuar_historico(db, minutos):
         piso = max(piso, date.fromisoformat(antigo) + timedelta(days=1))
     desde = estado(db, "historico_concluido_desde")
     dia = date.fromisoformat(desde) - timedelta(days=1) if desde else date.fromisoformat(fim)
+    return dia, piso, date.fromisoformat(fim)
+
+
+def sinalizar_pendencia(db):
+    """No GitHub Actions, avisa o workflow se ainda ha dias da carga historica: o proximo
+    passo do workflow dispara outra execucao (o cron do GitHub atrasa ou pula)."""
+    saida = os.environ.get("GITHUB_OUTPUT")
+    if not saida:
+        return
+    try:
+        lim = limites_historico(db)
+        pendente = bool(lim) and lim[0] >= lim[1]
+    except Exception as e:
+        log.warning("nao consegui verificar a carga historica: %s", e)
+        pendente = False
+    with open(saida, "a", encoding="utf-8") as f:
+        f.write(f"historico_pendente={'true' if pendente else 'false'}\n")
+    log.info("carga historica pendente: %s", pendente)
+
+
+def continuar_historico(db, minutos):
+    """Avanca a carga historica pendente de HOJE PARA TRAS, um dia por vez, ate o limite de
+    tempo: os dados mais recentes chegam primeiro e nao se gasta tempo com dias que estao
+    perto de sair pela retencao. O progresso fica em historico_concluido_desde (o dia mais
+    antigo ja carregado nessa direcao)."""
+    lim = limites_historico(db)
+    if not lim:
+        return
+    dia, piso, fim = lim
     if dia < piso:
         log.info("historico concluido (%s ate %s)", piso, fim)
         return
