@@ -45,6 +45,9 @@ RETENCAO_DIAS = 366
 MAX_TENTATIVAS = 5
 WORKERS = int(os.getenv("WORKERS", "6"))
 DETALHAR = os.getenv("DETALHAR", "1") == "1"
+# Tempo de carga historica por execucao (GitHub Actions corta o job em 6h; cron a cada 2h)
+HISTORICO_MINUTOS = int(os.getenv("HISTORICO_MINUTOS", "320"))
+HISTORICO_MINUTOS_INCREMENTAL = int(os.getenv("HISTORICO_MINUTOS_INCREMENTAL", "90"))
 
 logging.basicConfig(stream=sys.stdout, level=logging.INFO,
                     format="%(asctime)s %(levelname)s %(message)s")
@@ -442,6 +445,7 @@ def modo_incremental():
     gravar_contratos(conn, contratos(inicio, hoje))
     estado(conn, "ultima_data_incremental", hoje.isoformat())
     manutencao(conn)
+    continuar_historico(conn, HISTORICO_MINUTOS_INCREMENTAL)
     conn.close()
 
 
@@ -456,27 +460,44 @@ def manutencao(conn):
 
 
 def modo_historico(dias):
-    """Retomavel: grava o progresso a cada janela de 30 dias. Se o job cair (limite de
-    6h do GitHub Actions), rodar de novo continua da janela seguinte."""
-    conn = conectar()
-    fim = date.today()
-    inicio = fim - timedelta(days=dias)
-    feito = estado(conn, "historico_concluido_ate")
-    if feito and date.fromisoformat(feito) >= inicio:
-        inicio = date.fromisoformat(feito) + timedelta(days=1)
-        log.info("retomando historico depois de %s", feito)
-    if inicio > fim:
-        log.info("historico ja concluido ate %s", feito)
-    log.info("historico de %s ate %s", inicio, fim)
-    if not estado(conn, "ultima_data_incremental"):
-        estado(conn, "ultima_data_incremental", fim.isoformat())
-    for a, b in janelas(inicio, fim):
-        gravar_compras(conn, contratacoes("publicacao", a, b))
-        gravar_contratos(conn, contratos(a, b))
-        estado(conn, "historico_concluido_ate", b.isoformat())
-        log.info("janela %s..%s concluida", a, b)
-    manutencao(conn)
-    conn.close()
+    """Marca a carga dos ultimos <dias> e comeca a executa-la. Retomavel: o progresso e
+    salvo dia a dia, e cada execucao do incremental continua de onde parou."""
+    db = conectar()
+    hoje = date.today()
+    inicio = hoje - timedelta(days=dias)
+    atual = estado(db, "historico_inicio")
+    if not atual or date.fromisoformat(atual) > inicio:
+        estado(db, "historico_inicio", inicio.isoformat())
+    if not estado(db, "historico_fim"):
+        estado(db, "historico_fim", hoje.isoformat())
+    if not estado(db, "ultima_data_incremental"):
+        estado(db, "ultima_data_incremental", hoje.isoformat())
+    continuar_historico(db, HISTORICO_MINUTOS)
+    manutencao(db)
+    db.close()
+
+
+def continuar_historico(db, minutos):
+    """Avanca a carga historica pendente, um dia por vez, ate o limite de tempo."""
+    ini, fim = estado(db, "historico_inicio"), estado(db, "historico_fim")
+    if not ini or not fim:
+        return
+    ini, fim = date.fromisoformat(ini), date.fromisoformat(fim)
+    feito = estado(db, "historico_concluido_ate")
+    dia = max(ini, date.fromisoformat(feito) + timedelta(days=1)) if feito else ini
+    if dia > fim:
+        log.info("historico concluido (%s ate %s)", ini, fim)
+        return
+    limite = time.monotonic() + minutos * 60
+    log.info("historico: continuando em %s (alvo %s..%s, limite %d min)", dia, ini, fim, minutos)
+    while dia <= fim and time.monotonic() < limite:
+        gravar_compras(db, contratacoes("publicacao", dia, dia))
+        gravar_contratos(db, contratos(dia, dia))
+        estado(db, "historico_concluido_ate", dia.isoformat())
+        log.info("historico: dia %s concluido", dia)
+        dia += timedelta(days=1)
+    restante = (fim - dia).days + 1
+    log.info("historico: %s", "concluido" if restante <= 0 else f"faltam {restante} dias")
 
 
 def modo_manual(numero_controle):

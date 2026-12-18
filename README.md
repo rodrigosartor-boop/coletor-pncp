@@ -82,11 +82,15 @@ Para montar no Supabase:
 1. Repositório privado: <https://github.com/rodrigosartor-boop/coletor-pncp>.
 2. Em **Settings → Secrets and variables → Actions → New repository secret**, crie
    `DATABASE_URL` com a string do passo 1.4.
-3. Em **Actions → Coletor PNCP → Run workflow**, rode `historico 365`. No teste, dois dias
-   levaram cerca de 28 minutos, então 12 meses levam dezenas de horas e não cabem nas 6 horas
-   de um job. O modo é retomável: grava o progresso a cada janela de 30 dias
-   (`coletor_estado.historico_concluido_ate`). Rode `historico 365` de novo até o log dizer
-   "historico ja concluido".
+3. Em **Actions → Coletor PNCP → Run workflow**, rode `historico 365` uma vez. Cada dia de
+   dados leva cerca de 14 minutos, então 12 meses levam umas 85 horas e não cabem nas 6 horas
+   de um job. A carga é retomável:
+   - O comando registra o alvo no banco (`coletor_estado.historico_inicio` e `historico_fim`)
+     e coleta por até 320 minutos (`HISTORICO_MINUTOS`).
+   - O progresso é salvo dia a dia em `historico_concluido_ate`.
+   - Cada execução do `incremental`, de 2 em 2 horas, avança mais 90 minutos
+     (`HISTORICO_MINUTOS_INCREMENTAL`) até chegar em `historico_fim`. Não precisa disparar nada de novo.
+
    Medidas do teste: cerca de 3.300 compras e 17 MB por dia, ou seja, uns 6 GB em 12 meses.
 4. A partir daí o cron `0 */2 * * *` roda `incremental` sozinho.
 
