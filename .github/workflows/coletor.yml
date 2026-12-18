@@ -2,7 +2,7 @@ name: Coletor PNCP
 
 on:
   schedule:
-    - cron: '0 */2 * * *'   # a cada 2 horas (UTC)
+    - cron: '17 */2 * * *'  # a cada 2 horas (UTC), fora da hora cheia: o GitHub atrasa/pula a hora cheia
   workflow_dispatch:
     inputs:
       modo:

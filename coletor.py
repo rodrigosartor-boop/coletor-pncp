@@ -516,14 +516,23 @@ def continuar_historico(db, minutos):
         return
     limite = time.monotonic() + minutos * 60
     log.info("historico: continuando em %s, de tras para frente ate %s (limite %d min)", dia, piso, minutos)
+    falhas = 0
     while dia >= piso and time.monotonic() < limite:
         try:
             gravar_compras(db, contratacoes("publicacao", dia, dia), detalhar=HISTORICO_DETALHAR)
             # contratos da carga antiga: so os de compras ja gravadas (sem consulta extra a API)
             gravar_contratos(db, contratos(dia, dia), checar_api=False)
         except RuntimeError as e:
-            log.error("historico: dia %s interrompido (%s); fica para a proxima execucao", dia, e)
-            break
+            falhas += 1
+            if falhas >= 6:
+                log.error("historico: dia %s falhou %d vezes (%s); fica para a proxima execucao",
+                          dia, falhas, e)
+                break
+            log.warning("historico: dia %s interrompido (%s); pausa de 2 min e nova tentativa (%d/6)",
+                        dia, e, falhas)
+            time.sleep(120)
+            continue
+        falhas = 0
         estado(db, "historico_concluido_desde", dia.isoformat())
         log.info("historico: dia %s concluido", dia)
         dia -= timedelta(days=1)

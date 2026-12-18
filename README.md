@@ -99,7 +99,7 @@ Para montar no Supabase:
    - Medidas: cerca de 3.300 compras por dia. Com detalhe são cerca de 17 MB por dia; só a lista ocupa bem menos.
    - O repositório é **público** porque Actions em repositório privado gratuito tem só
      2.000 minutos por mês, e este coletor precisa de mais. A senha do banco fica só no secret.
-4. A partir daí o cron `0 */2 * * *` roda `incremental` sozinho.
+4. A partir daí o cron `17 */2 * * *` (a cada 2 horas, no minuto 17) roda `incremental` sozinho.
 
 ### 3. Conferir
 
