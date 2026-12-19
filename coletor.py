@@ -59,13 +59,18 @@ log = logging.getLogger("coletor")
 
 
 # ---------------------------------------------------------------- HTTP
+_HOST_WWW = [os.environ.get("PNCP_WWW") == "1"]
+
+
 def http_get(url, params=None):
     """GET com backoff exponencial em 429/5xx/timeout. Devolve JSON, ou None em 204/404."""
     if params:
         url = f"{url}?{urllib.parse.urlencode(params)}"
-    req = urllib.request.Request(url, headers={"Accept": "application/json",
-                                               "User-Agent": "coletor-pncp/1.0"})
     for tentativa in range(1, MAX_TENTATIVAS + 1):
+        if _HOST_WWW[0]:
+            url = url.replace("https://pncp.gov.br/", "https://www.pncp.gov.br/", 1)
+        req = urllib.request.Request(url, headers={"Accept": "application/json",
+                                                   "User-Agent": "coletor-pncp/1.0"})
         try:
             with urllib.request.urlopen(req, timeout=60) as r:
                 corpo = r.read()
@@ -81,6 +86,12 @@ def http_get(url, params=None):
                 continue
             raise RuntimeError(f"HTTP {e.code} em {url}: {e.read()[:300]!r}") from e
         except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+            # o certificado de pncp.gov.br ja saiu emitido so para www.pncp.gov.br
+            # (19/12/2026): mesma API, outro nome; troca e tenta de novo na hora
+            if "CERTIFICATE_VERIFY_FAILED" in str(e) and not _HOST_WWW[0]:
+                _HOST_WWW[0] = True
+                log.warning("certificado de pncp.gov.br invalido; usando www.pncp.gov.br")
+                continue
             espera = 2 ** tentativa
             log.warning("Falha de rede em %s: %s (tentativa %d/%d), aguardando %ss",
                         url, e, tentativa, MAX_TENTATIVAS, espera)
