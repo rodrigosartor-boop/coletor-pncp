@@ -52,6 +52,13 @@ HISTORICO_MINUTOS_INCREMENTAL = int(os.getenv("HISTORICO_MINUTOS_INCREMENTAL", "
 # Carga antiga so com a lista (sem itens/arquivos/historico): ~1 requisicao por 50 compras.
 # Compras antigas que forem atualizadas depois sao detalhadas pelo incremental.
 HISTORICO_DETALHAR = os.getenv("HISTORICO_DETALHAR", "0") == "1"
+# teto do detalhamento por execucao: o que passar fica so com os dados da lista
+# (detalhado_em vazio) e e detalhado quando reaparecer numa execucao seguinte
+DETALHE_MINUTOS = int(os.getenv("DETALHE_MINUTOS", "60"))
+# tempo total da execucao (o job do GitHub e encerrado aos 350 min)
+EXECUCAO_MINUTOS = int(os.getenv("EXECUCAO_MINUTOS", "330"))
+INICIO = time.monotonic()
+_DETALHE_ATE = [INICIO + DETALHE_MINUTOS * 60]
 
 logging.basicConfig(stream=sys.stdout, level=logging.INFO,
                     format="%(asctime)s %(levelname)s %(message)s")
@@ -361,6 +368,8 @@ def precisa_detalhar(db, compras):
 
 
 def _det(c):
+    if time.monotonic() > _DETALHE_ATE[0]:
+        return c["numeroControlePNCP"], None
     try:
         return c["numeroControlePNCP"], detalhar(
             c["orgaoEntidade"]["cnpj"], c["anoCompra"], c["sequencialCompra"])
@@ -553,6 +562,9 @@ def continuar_historico(db, minutos):
     if dia < piso:
         log.info("historico concluido (%s ate %s)", piso, fim)
         return
+    # nunca passa do tempo total da execucao (com 10 min de folga para fechar)
+    restante = EXECUCAO_MINUTOS - (time.monotonic() - INICIO) / 60 - 10
+    minutos = max(0, min(minutos, int(restante)))
     limite = time.monotonic() + minutos * 60
     log.info("historico: continuando em %s, de tras para frente ate %s (limite %d min)", dia, piso, minutos)
     falhas = 0
